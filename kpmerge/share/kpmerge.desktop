@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=kpmerge
+GenericName=KeePassXC merge reviewer
+Comment=Review a KeePassXC database merge item by item before writing it
+Exec=kpmerge %F
+Icon=keepassxc
+Terminal=false
+Categories=Utility;Security;Qt;
+MimeType=application/x-keepass2;

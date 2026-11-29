@@ -1,5 +1,7 @@
 # kpmerge
 
+[![CI](https://github.com/salty-flower/kpmerge/actions/workflows/ci.yml/badge.svg)](https://github.com/salty-flower/kpmerge/actions/workflows/ci.yml)
+
 A Qt desktop tool that shows what merging two KeePassXC databases would change,
 lets you accept or drop each change,
 and only then writes the merged file.
@@ -10,10 +12,29 @@ and runs the same `Merger` class that `keepassxc-cli merge` and the KeePassXC GU
 so "accept everything" produces exactly what `keepassxc-cli merge` produces.
 The test suite checks that against the real `keepassxc-cli` binary.
 
+## Install and run
+
+kpmerge is distributed as a Nix flake for Linux (x86_64, aarch64) and Apple Silicon macOS:
+
+```sh
+nix run github:salty-flower/kpmerge -- A.kdbx B.kdbx       # try it
+nix profile install github:salty-flower/kpmerge           # install `kpmerge`
+```
+
+On NixOS or Home Manager, add the flake as an input and use `inputs.kpmerge.packages.${system}.default`.
+
+Building the package also runs the test suite.
+On Linux, CI builds and tests every push; the macOS build is defined but not yet tested on real hardware.
+Native macOS and Windows downloads are not available yet.
+
+Try it on copies of your databases first.
+
 ## What it shows
 
-- New, changed, moved and (in Synchronize mode) deleted entries and groups,
+- New, changed and moved entries and groups,
   new custom icons, and database-level custom data.
+  KeePassXC's file merge never deletes anything (KDBX files do not store a merge mode),
+  so an entry deleted in one file stays in the other.
 - For a changed entry: every field that differs, the current value next to the incoming one,
   and which side wins and why (KeePassXC keeps the newer version and moves the other into history).
 - For a move: the group path it moves from and to.
@@ -82,7 +103,7 @@ so your KeePassXC configuration is never read or changed.
 
 Not supported: YubiKey challenge-response, and KDBX 3 / `.kdb` files that KeePassXC itself cannot open.
 
-## Building (NixOS / Nix)
+## Building from source
 
 ```sh
 nix develop                      # Qt 6, Botan, cmake, ninja, ccache, patched KeePassXC 2.8.0 source
@@ -112,10 +133,13 @@ That hook defers an `include(kpmerge/kpmerge.cmake)` until KeePassXC's top-level
 so the kpmerge targets link `keepassxc_core` directly.
 Only `keepassxc_core` and kpmerge are built, not the KeePassXC application.
 
-Without Nix, set `KEEPASSXC_SRC` to a KeePassXC 2.8.0 source tree
-and install its build dependencies (Qt 6, Botan 3, zlib, minizip, PCSC-Lite, readline).
+`nix build` builds the same package as `nix run`, tests included.
+
+Without Nix, set `KEEPASSXC_SRC` to a KeePassXC 2.8.0 source tree,
+install its build dependencies (Qt 6, Botan 3, zlib, minizip, PCSC-Lite, readline) and Nushell,
+and run `nu kpmerge/build.nu`.
 
 ## License
 
-kpmerge links KeePassXC, which is GPL-2.0-or-later / GPL-3.0,
-so a built kpmerge binary is covered by the GPL.
+GPL-3.0-or-later, see [LICENSE](LICENSE).
+kpmerge links KeePassXC, which is licensed under the GPL.
