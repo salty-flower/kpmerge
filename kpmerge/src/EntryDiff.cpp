@@ -149,10 +149,8 @@ namespace kpmerge
             const auto cv = ca->contains(key) ? ca->value(key) : QString();
             const auto iv = ia->contains(key) ? ia->value(key) : QString();
             if (cv != iv || ca->contains(key) != ia->contains(key)) {
-                out.append({QStringLiteral("Attribute \"%1\"").arg(key),
-                            ca->contains(key) ? cv : QStringLiteral("(absent)"),
-                            ia->contains(key) ? iv : QStringLiteral("(absent)"),
-                            secret && ca->contains(key) && ia->contains(key)});
+                // Absent values stay empty (shown as a dash) so masking never hides "absent".
+                out.append({QStringLiteral("Attribute \"%1\"").arg(key), cv, iv, secret});
             }
         }
 

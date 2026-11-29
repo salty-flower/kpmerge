@@ -22,6 +22,11 @@ The test suite checks that against the real `keepassxc-cli` binary.
   KeePassXC keeps the version in the file being written and discards the other one, not even into history.
   kpmerge lists these so you can copy values by hand.
 - Entries that exist only in the file being written. A merge never touches them.
+- KeePassXC merge behaviour that loses or skips data, said out loud:
+  - if the file being written keeps unlimited history,
+    KeePassXC's merge drops the replaced version of every changed entry instead of moving it into history;
+  - for groups, KeePassXC does not merge the "expires" flag or a switch back to built-in icon #0;
+    those rows are labelled "KeePassXC does not merge this".
 
 Passwords and protected fields stay masked until you tick "Show passwords and protected fields".
 UUIDs are never shown; items are named by title and group path.
@@ -33,6 +38,10 @@ UUIDs are never shown; items are named by title and group path.
   Dependencies are followed automatically:
   dropping a new group drops the new entries and moves into it,
   and accepting such an entry re-selects its group.
+  The same applies to custom icons, to `{REF:…}` field references between new entries,
+  and to group moves that would otherwise put a group inside its own subtree.
+- Database-level custom data is accepted or dropped as one unit,
+  because KeePassXC decides it with one timestamp for the whole set.
 - To honour a dropped change, kpmerge edits a private in-memory copy of the source database
   so that KeePassXC's `Merger` has nothing to do for that item,
   then runs `Merger` unchanged.

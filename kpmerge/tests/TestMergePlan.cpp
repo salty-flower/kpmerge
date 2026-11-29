@@ -26,6 +26,195 @@ private slots:
         Config::createConfigFromFile(m_configDir->filePath(QStringLiteral("config.ini")));
     }
 
+    // Found by GPT review probes; kept as regression tests.
+    void droppedMoveKeepsAcceptedChange()
+    {
+        Scenario s;
+        QString error;
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        modifyEntry(findEntry(b.data(), "fb"), at(3), [](Entry* e) { e->setPassword("updated"); });
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        QVERIFY(item(plan, Action::EntryModified, "fb"));
+        plan.setSelected(item(plan, Action::EntryMoved, "fb")->id, false);
+        auto preview = session.buildResult(plan, Direction::BIntoA, nullptr, &error);
+        auto* entry = findEntry(preview.data(), "fb");
+        QCOMPARE(entry->group()->name(), QString("Social"));
+        QCOMPARE(entry->password(), QString("updated"));
+        auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+    }
+
+    void droppedNewGroupKeepsChangesToEntriesInside()
+    {
+        Scenario s;
+        QString error;
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        modifyEntry(findEntry(b.data(), "toplevel"), at(3), [](Entry* e) { e->setPassword("updated"); });
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        plan.setSelected(item(plan, Action::GroupAdded, "Travel")->id, false);
+        QVERIFY(item(plan, Action::EntryModified, "toplevel")->selected);
+        auto preview = session.buildResult(plan, Direction::BIntoA, nullptr, &error);
+        auto* entry = findEntry(preview.data(), "toplevel");
+        QCOMPARE(entry->group(), preview->rootGroup());
+        QCOMPARE(entry->password(), QString("updated"));
+        auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+    }
+
+    // KeePassXC merges database custom data as one unit, so the items move together.
+    void customDataIsAcceptedOrDroppedTogether()
+    {
+        Scenario s;
+        QString error;
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        b->metadata()->customData()->set("shared", "new");
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        plan.setSelected(item(plan, Action::CustomDataSet, "shared")->id, false);
+        QVERIFY(!item(plan, Action::CustomDataSet, "kpmerge-test")->selected);
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+        auto written = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        QVERIFY(!written->metadata()->customData()->contains("shared"));
+        QVERIFY(!written->metadata()->customData()->contains("kpmerge-test"));
+    }
+
+    // With unlimited history KeePassXC's merge drops the replaced version; kpmerge must say so.
+    void unlimitedHistoryIsFlagged()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        a->metadata()->setHistoryMaxItems(-1);
+        writeFile(s.pathA, serialize(a.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        QVERIFY(plan.warnings.join(' ').contains("unlimited history"));
+        QVERIFY(item(plan, Action::EntryModified, "gmail")->explanation.contains("unlimited history"));
+    }
+
+    void refusesWhenSymlinkRetargeted()
+    {
+        Scenario s;
+        const auto copy = s.dir.filePath("copy.kdbx");
+        const auto alias = s.dir.filePath("alias.kdbx");
+        QVERIFY(QFile::copy(s.pathA, copy));
+        QVERIFY(QFile::link(s.pathA, alias));
+        const auto original = readFile(s.pathA);
+        MergeSession session;
+        QString error;
+        QVERIFY(session.load(alias, testKey(), s.pathB, nullptr, &error));
+        auto plan = session.plan(Direction::BIntoA, &error);
+        QVERIFY(QFile::remove(alias));
+        QVERIFY(QFile::link(copy, alias));
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY(!applied.ok);
+        QCOMPARE(readFile(copy), original);
+        QCOMPARE(readFile(s.pathA), original);
+    }
+
+    // Merger copies the expiry time but not the "expires" flag, and ignores a switch to icon #0.
+    void groupFieldsKeePassXCDoesNotMergeAreLabelled()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        auto* oldGroup = findGroup(a.data(), "Banking");
+        auto* newGroup = findGroup(b.data(), "Finance");
+        oldGroup->setUpdateTimeinfo(false);
+        newGroup->setUpdateTimeinfo(false);
+        oldGroup->setIcon(12);
+        newGroup->setIcon(0);
+        oldGroup->setExpires(false);
+        newGroup->setExpires(true);
+        writeFile(s.pathA, serialize(a.data()));
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        const auto* banking = item(plan, Action::GroupModified, "Banking");
+        QVERIFY(banking);
+        QStringList notMerged;
+        for (const auto& field : banking->fields) {
+            if (field.field.contains("does not merge")) {
+                notMerged << field.field.section(' ', 0, 0);
+            }
+        }
+        QCOMPARE(notMerged, (QStringList{"Icon", "Expires"}));
+        QVERIFY(!banking->summary.contains("Icon"));
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+    }
+
+    void oneSidedProtectedAttributeIsMasked()
+    {
+        Scenario s;
+        QString error;
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        findEntry(b.data(), "gmail")->attributes()->set("API token", "token value", true);
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        const auto plan = planFor(session, s);
+        for (const auto& field : item(plan, Action::EntryModified, "gmail")->fields) {
+            if (field.field.contains("API token")) {
+                QVERIFY(field.secret);
+                QVERIFY(field.current.isEmpty());
+                return;
+            }
+        }
+        QFAIL("Expected a custom attribute diff");
+    }
+
+    // {REF:P@I:uuid} to another new entry: dropping the referenced entry drops the referrer.
+    void fieldReferencesAreDependencies()
+    {
+        Scenario s;
+        QString error;
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        const auto* owner = addEntry(b->rootGroup(), "owner", "", "linked password", at(3));
+        findEntry(b.data(), "new-in-B")->setPassword(QString("{REF:P@I:%1}").arg(owner->uuidToHex().toUpper()));
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        plan.setSelected(item(plan, Action::EntryAdded, "owner")->id, false);
+        QVERIFY(!item(plan, Action::EntryAdded, "new-in-B")->selected);
+        plan.setSelected(item(plan, Action::EntryAdded, "new-in-B")->id, true);
+        QVERIFY(item(plan, Action::EntryAdded, "owner")->selected);
+    }
+
+    // Accepting "move Banking under Social" while dropping "move Social out of Banking" would
+    // make a cycle, which crashes KeePassXC's Merger. The dependency prevents that selection.
+    void groupMoveThatWouldCycleIsDroppedTogether()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        auto* oldChild = findGroup(a.data(), "Social");
+        oldChild->setParent(findGroup(a.data(), "Banking"));
+        oldChild->setTimeInfo(timesAt(at(1)));
+        auto* newParent = findGroup(b.data(), "Social");
+        auto* newChild = findGroup(b.data(), "Finance");
+        newParent->setTimeInfo(timesAt(at(4)));
+        newChild->setParent(newParent);
+        newChild->setTimeInfo(timesAt(at(4)));
+        writeFile(s.pathA, serialize(a.data()));
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        const int moveParent = item(plan, Action::GroupMoved, "Banking")->id;
+        const int moveChild = item(plan, Action::GroupMoved, "Social")->id;
+        plan.setSelected(moveChild, false);
+        QVERIFY(!plan.find(moveParent)->selected);
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+    }
+
     void planShowsEveryChange()
     {
         Scenario s;

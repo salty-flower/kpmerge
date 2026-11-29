@@ -269,6 +269,7 @@ namespace kpmerge
                 return fail(QStringLiteral("Cannot open %1: %2").arg(paths[i], file.errorString()));
             }
             sides[i].path = paths[i];
+            sides[i].canonicalPath = QFileInfo(paths[i]).canonicalFilePath();
             sides[i].bytes = file.readAll();
             sides[i].sha256 = sha256(sides[i].bytes);
             sides[i].key = keys[i];
@@ -386,10 +387,11 @@ namespace kpmerge
                     item.title = se->title();
                     item.location = entryLocation(se);
                     item.summary = QStringLiteral("only in %1 → copied into %2").arg(plan.sourceName, item.location);
-                    item.explanation = QStringLiteral("This entry exists only in %1. It will be copied into %2 under %3, "
-                                                      "together with its %4 history version(s).")
-                                           .arg(plan.sourceName, plan.targetName, item.location)
-                                           .arg(se->historyItems().size());
+                    item.explanation = QStringLiteral("This entry exists only in %1. It will be copied into %2 under %3")
+                                           .arg(plan.sourceName, plan.targetName, item.location);
+                    item.explanation += se->historyItems().isEmpty()
+                                            ? QStringLiteral(".")
+                                            : QStringLiteral(", together with its %1 older version(s).").arg(se->historyItems().size());
                     item.fields = describeEntry(se, true);
                 } else if (sg) {
                     item.action = Action::GroupAdded;
@@ -435,8 +437,19 @@ namespace kpmerge
                     item.title = tg->name();
                     item.location = groupPath(tg->parentGroup());
                     item.fields = diffGroups(tg, sg);
+                    // Merger::resolveGroupConflict() copies name, notes, expiry *time* and the icon,
+                    // but not the "expires" flag, and only compares icon UUIDs when the incoming
+                    // icon number is 0. Label differences it will not copy instead of implying they apply.
+                    const bool iconApplied = sg->iconNumber() == 0 ? tg->iconUuid() != sg->iconUuid()
+                                                                   : tg->iconNumber() != sg->iconNumber();
+                    const bool expiryApplied = tg->timeInfo().expires() == sg->timeInfo().expires();
                     QStringList names;
-                    for (const auto& f : item.fields) {
+                    for (auto& f : item.fields) {
+                        if ((f.field == QStringLiteral("Icon") && !iconApplied)
+                            || (f.field == QStringLiteral("Expires") && !expiryApplied)) {
+                            f.field += QStringLiteral(" (differs, but KeePassXC does not merge this)");
+                            continue;
+                        }
                         if (f.field != QStringLiteral("Modified")) {
                             names << f.field;
                         }
@@ -539,7 +552,9 @@ namespace kpmerge
                         item.summary = meta.action == Action::CustomDataSet ? QStringLiteral("value taken from %1").arg(plan.sourceName)
                                                                             : QStringLiteral("removed, %1 no longer has it").arg(plan.sourceName);
                         item.explanation = QStringLiteral("Database-level custom data (used by KeePassXC and its integrations). "
-                                                          "%1 changed it more recently.")
+                                                          "%1 changed it more recently. KeePassXC merges all database custom "
+                                                          "data at once, decided by one timestamp for the whole set, so these "
+                                                          "items can only be accepted or dropped together.")
                                                .arg(plan.sourceName);
                     }
                 } else {
@@ -622,6 +637,64 @@ namespace kpmerge
             }
         }
 
+        QHash<QUuid, int> entryAddedId;
+        QHash<QUuid, int> groupMovedId;
+        QList<int> customDataIds;
+        for (const auto& item : plan.items) {
+            if (item.action == Action::EntryAdded) {
+                entryAddedId.insert(item.uuid, item.id);
+            } else if (item.action == Action::GroupMoved) {
+                groupMovedId.insert(item.uuid, item.id);
+            } else if (item.action == Action::CustomDataSet || item.action == Action::CustomDataRemoved) {
+                customDataIds << item.id;
+            }
+        }
+        static const QRegularExpression reference(QStringLiteral("\\{REF:[TUPANI]@I:([0-9A-Fa-f]{32})\\}"));
+        for (auto& item : plan.items) {
+            // Database custom data is merged as one unit (see the item explanation).
+            if (item.action == Action::CustomDataSet || item.action == Action::CustomDataRemoved) {
+                for (int other : customDataIds) {
+                    if (other != item.id) {
+                        item.dependsOn << other;
+                    }
+                }
+            }
+            // An entry whose fields reference another new entry ({REF:P@I:uuid}) needs that entry.
+            if (item.action == Action::EntryAdded || item.action == Action::EntryModified) {
+                Entry* se = S->rootGroup()->findEntryByUuid(item.uuid);
+                for (const auto& key : se->attributes()->keys()) {
+                    auto it = reference.globalMatch(se->attributes()->value(key));
+                    while (it.hasNext()) {
+                        const QUuid target = QUuid::fromRfc4122(QByteArray::fromHex(it.next().captured(1).toLatin1()));
+                        if (entryAddedId.contains(target) && entryAddedId.value(target) != item.id) {
+                            item.dependsOn << entryAddedId.value(target);
+                        }
+                    }
+                }
+            }
+            // Moving group X under P while P is still inside X would make a cycle (KeePassXC
+            // crashes). Every group between P and X must move out too.
+            if (item.action == Action::GroupMoved) {
+                Group* sg = S->rootGroup()->findGroupByUuid(item.uuid);
+                Group* tx = T->rootGroup()->findGroupByUuid(item.uuid);
+                Group* tp = sg && sg->parentGroup() ? T->rootGroup()->findGroupByUuid(sg->parentGroup()->uuid()) : nullptr;
+                QList<int> chain;
+                bool insideX = false;
+                for (Group* g = tp; g; g = g->parentGroup()) {
+                    if (g == tx) {
+                        insideX = true;
+                        break;
+                    }
+                    if (groupMovedId.contains(g->uuid())) {
+                        chain << groupMovedId.value(g->uuid());
+                    }
+                }
+                if (insideX) {
+                    item.dependsOn << chain;
+                }
+            }
+        }
+
         // ---- informational items: what the merge will *not* do -------------------------
         QSet<QUuid> sourceEntries;
         for (auto* se : S->rootGroup()->entriesRecursive(false)) {
@@ -682,6 +755,27 @@ namespace kpmerge
         }
         warnings.removeDuplicates();
         plan.warnings = warnings;
+
+        // Merger::mergeHistory() loops `historyMaxItems` times to detect history changes, so with
+        // unlimited history (-1) it never applies merged history: the replaced version is lost.
+        if (T->metadata()->historyMaxItems() < 0) {
+            bool affected = false;
+            for (auto& item : plan.items) {
+                if (item.action == Action::EntryModified) {
+                    affected = true;
+                    item.explanation += QStringLiteral(" Warning: %1 keeps unlimited history, and in that case KeePassXC's "
+                                                       "merge does not keep the replaced version in history at all.")
+                                            .arg(plan.targetName);
+                }
+            }
+            if (affected) {
+                plan.warnings << QStringLiteral("%1 is set to keep unlimited history. With that setting KeePassXC's merge "
+                                                "(also keepassxc-cli and the KeePassXC app) drops the replaced version of "
+                                                "every changed entry instead of moving it into history. Set a history limit "
+                                                "in %1's database settings first, or drop the changed entries here.")
+                                     .arg(plan.targetName);
+            }
+        }
 
         for (auto* te : T->rootGroup()->entriesRecursive(false)) {
             if (sourceEntries.contains(te->uuid()) || deletionId.contains(te->uuid())) {
@@ -854,8 +948,26 @@ namespace kpmerge
     {
         QHash<QString, const PlanItem*> byKey;
         QSet<QString> expected;
+        QStringList problems;
+        const auto* sourceData = source(dir).db->metadata()->customData();
+        const auto* targetData = target(dir).db->metadata()->customData();
+        const auto* resultData = result->metadata()->customData();
         for (const auto& item : plan.items) {
             if (item.verifyKey.isEmpty() || item.action == Action::DeletedObjectsChanged) {
+                continue;
+            }
+            // Database custom data carries one timestamp for the whole set, and saving refreshes
+            // it (random padding), so a re-merge cannot show what is left. Compare values instead.
+            if (item.action == Action::CustomDataSet || item.action == Action::CustomDataRemoved) {
+                const auto* want = item.selected ? sourceData : targetData;
+                const bool ok = want->contains(item.key) == resultData->contains(item.key)
+                                && want->value(item.key) == resultData->value(item.key);
+                if (!ok) {
+                    problems << QStringLiteral("%1: %2 \"%3\"")
+                                    .arg(item.selected ? QStringLiteral("Still not merged although selected")
+                                                       : QStringLiteral("Merged although dropped"),
+                                         actionLabel(item.action), item.title);
+                }
                 continue;
             }
             byKey.insert(item.verifyKey, &item);
@@ -873,8 +985,10 @@ namespace kpmerge
         QSet<QString> actual;
         QHash<QString, QString> residualText;
         for (const auto& change : residual) {
-            if (change.type() == Merger::Change::Type::Metadata && change.details() == kDeletedObjectsText) {
-                continue;
+            if (change.type() == Merger::Change::Type::Metadata
+                && (change.details() == kDeletedObjectsText || change.details().startsWith(QStringLiteral("Adding custom data "))
+                    || change.details().startsWith(QStringLiteral("Removed custom data ")))) {
+                continue; // deletion bookkeeping follows the deletions; custom data is checked by value above
             }
             actual.insert(changeKey(change));
             residualText.insert(changeKey(change), change.toString());
@@ -886,7 +1000,6 @@ namespace kpmerge
             }
             return residualText.value(key, key);
         };
-        QStringList problems;
         for (const auto& key : actual) {
             if (!expected.contains(key)) {
                 problems << QStringLiteral("Still not merged although selected: %1").arg(label(key));
@@ -905,7 +1018,14 @@ namespace kpmerge
     {
         ApplyResult result;
         Side& tgt = targetMut(dir);
+        // Write to the file that was unlocked, even if the path is a symlink that now points elsewhere.
         const QString canonical = QFileInfo(tgt.path).canonicalFilePath();
+        if (canonical != tgt.canonicalPath) {
+            result.error = QStringLiteral("%1 now resolves to a different file than the one that was unlocked "
+                                          "(%2 instead of %3). Nothing was written.")
+                               .arg(fileName(tgt.path), canonical, tgt.canonicalPath);
+            return result;
+        }
 
         auto fileUnchanged = [&]() {
             QFile file(canonical);
@@ -987,6 +1107,7 @@ namespace kpmerge
         // The written file becomes the new pristine target, so a further review starts from it.
         auto fresh = readDatabase(newBytes, tgt.key, &error);
         if (fresh) {
+            tgt.canonicalPath = canonical;
             tgt.bytes = newBytes;
             tgt.sha256 = sha256(newBytes);
             tgt.db = fresh;

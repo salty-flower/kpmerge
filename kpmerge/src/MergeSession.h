@@ -29,6 +29,7 @@ namespace kpmerge
     struct Side
     {
         QString path;
+        QString canonicalPath; // symlinks resolved at unlock time; writes go only here
         QByteArray bytes;  // encrypted file contents as read at unlock time
         QByteArray sha256; // of `bytes`, to detect the file changing underneath us
         QSharedPointer<const CompositeKey> key;
