@@ -4,6 +4,7 @@
 // directly (what `keepassxc-cli merge` calls) or, when available, the keepassxc-cli binary.
 #include "Fixtures.h"
 
+#include "core/AutoTypeAssociations.h"
 #include "core/Config.h"
 #include "core/Merger.h"
 #include "crypto/Crypto.h"
@@ -11,6 +12,7 @@
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTest>
+#include <algorithm>
 
 
 
@@ -24,6 +26,134 @@ private slots:
         QVERIFY(Crypto::init());
         m_configDir.reset(new QTemporaryDir());
         Config::createConfigFromFile(m_configDir->filePath(QStringLiteral("config.ini")));
+    }
+
+    void acceptedNewEntryKeepsItsHistoryIcon()
+    {
+        Scenario s;
+        QString error;
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        auto* entry = findEntry(b.data(), "new-in-B");
+        const auto icon = entry->iconUuid();
+        modifyEntry(entry, at(3), [](Entry* e) { e->setIcon(0); });
+        writeFile(s.pathB, serialize(b.data()));
+
+        MergeSession session;
+        auto plan = planFor(session, s);
+        const auto* iconItem = item(plan, Action::IconAdded, "Plane");
+        QVERIFY(iconItem);
+        plan.setSelected(iconItem->id, false);
+        const auto* entryItem = item(plan, Action::EntryAdded, "new-in-B");
+        QVERIFY(entryItem);
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+        if (!entryItem->selected) {
+            QVERIFY(!findEntry(session.a().db.data(), "new-in-B"));
+            return;
+        }
+        auto* saved = findEntry(session.a().db.data(), "new-in-B");
+        QVERIFY(saved);
+        QCOMPARE(saved->historyItems().size(), 1);
+        QCOMPARE(saved->historyItems().first()->iconUuid(), icon);
+        QVERIFY(session.a().db->metadata()->hasCustomIcon(icon));
+    }
+
+    void droppingEditPreservesSameSecondTargetHistory()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto* entry = findEntry(a.data(), "gmail");
+        modifyEntry(entry, at(1), [](Entry* e) { e->setPassword("second"); });
+        modifyEntry(entry, at(1, 2), [](Entry* e) { e->setPassword("third"); });
+        writeFile(s.pathA, serialize(a.data()));
+
+        MergeSession session;
+        auto plan = planFor(session, s);
+        const auto* edit = item(plan, Action::EntryModified, "gmail");
+        QVERIFY(edit);
+        plan.setSelected(edit->id, false);
+        QCOMPARE(findEntry(session.a().db.data(), "gmail")->historyItems().size(), 2);
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+        QCOMPARE(findEntry(session.a().db.data(), "gmail")->historyItems().size(), 2);
+    }
+
+    void acceptedMovePreservesItsLocationTimestamp()
+    {
+        Scenario s;
+        MergeSession session;
+        const auto plan = planFor(session, s);
+        QVERIFY(item(plan, Action::EntryMoved, "fb"));
+        const auto movedAt = findEntry(session.b().db.data(), "fb")->timeInfo().locationChanged();
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+        const auto* entry = findEntry(session.a().db.data(), "fb");
+        QCOMPARE(entry->group()->name(), QString("Email"));
+        QCOMPARE(entry->timeInfo().locationChanged(), movedAt);
+    }
+
+    void olderHistoryThatCannotFitDoesNotBlockOtherChanges()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        a->metadata()->setHistoryMaxSize(1);
+        writeFile(s.pathA, serialize(a.data()));
+
+        MergeSession session;
+        const auto plan = planFor(session, s);
+        QVERIFY(item(plan, Action::EntryAdded, "new-in-B"));
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+    }
+
+    void autoTypeAssociationSequenceIsVisible()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        auto* target = findEntry(a.data(), "gmail");
+        auto* source = findEntry(b.data(), "gmail");
+        target->autoTypeAssociations()->add({"Terminal", "{USERNAME}{ENTER}"});
+        source->autoTypeAssociations()->add({"Terminal", "{PASSWORD}{ENTER}"});
+        const auto fields = diffEntries(target, source);
+        QVERIFY(std::any_of(fields.cbegin(), fields.cend(), [](const auto& field) {
+            return field.field == "Auto-Type";
+        }));
+    }
+
+    void moveUnderNewDescendantRequiresAncestorMove()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto* x = addGroup(a->rootGroup(), "X", at(1));
+        auto* p = addGroup(x, "P", at(1));
+        const auto xId = x->uuid();
+        const auto pId = p->uuid();
+        writeFile(s.pathA, serialize(a.data()));
+        auto b = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto* bp = b->rootGroup()->findGroupByUuid(pId);
+        bp->setParent(b->rootGroup());
+        auto info = bp->timeInfo();
+        info.setLocationChanged(at(3));
+        bp->setTimeInfo(info);
+        auto* n = addGroup(bp, "N", at(3));
+        auto* bx = b->rootGroup()->findGroupByUuid(xId);
+        bx->setParent(n);
+        info = bx->timeInfo();
+        info.setLocationChanged(at(3));
+        bx->setTimeInfo(info);
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        const auto* moveP = item(plan, Action::GroupMoved, "P");
+        const auto* moveX = item(plan, Action::GroupMoved, "X");
+        QVERIFY(moveP && moveX);
+        plan.setSelected(moveP->id, false);
+        QVERIFY(!plan.find(moveX->id)->selected);
     }
 
     // Found by GPT review probes; kept as regression tests.
