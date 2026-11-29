@@ -20,6 +20,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QMap>
 #include <QMutex>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -164,6 +165,33 @@ namespace kpmerge
         {
             for (const auto& obj : db->deletedObjects()) {
                 if (obj.uuid == uuid) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Custom icons an entry needs: its own and those of its history versions (Merger copies
+        // the history along with the entry).
+        QList<QUuid> iconsUsedBy(const Entry* entry)
+        {
+            QList<QUuid> icons;
+            if (!entry->iconUuid().isNull()) {
+                icons << entry->iconUuid();
+            }
+            for (const auto* h : entry->historyItems()) {
+                if (!h->iconUuid().isNull() && !icons.contains(h->iconUuid())) {
+                    icons << h->iconUuid();
+                }
+            }
+            return icons;
+        }
+
+        // Does `group` or any of its ancestors (in the same database) satisfy `pred`?
+        template <typename Pred> bool anyAncestor(const Group* group, Pred pred)
+        {
+            for (auto* g = group; g && g->parentGroup(); g = g->parentGroup()) {
+                if (pred(g)) {
                     return true;
                 }
             }
@@ -475,7 +503,8 @@ namespace kpmerge
                     item.toPath = entryLocation(se);
                     item.location = item.fromPath;
                     item.summary = QStringLiteral("%1 → %2").arg(item.fromPath, item.toPath);
-                    item.explanation = QStringLiteral("The entry was moved more recently in %1 (on %2). It moves from %3 to %4.")
+                    item.explanation = QStringLiteral("The entry was moved more recently in %1 (on %2). It moves from %3 to %4. "
+                                                      "KeePassXC keeps the entry's old \"moved on\" date when it applies the move.")
                                            .arg(plan.sourceName, formatTime(se->timeInfo().locationChanged()), item.fromPath, item.toPath);
                 } else if (sg && tg) {
                     item.action = Action::GroupMoved;
@@ -535,6 +564,8 @@ namespace kpmerge
                         for (auto* entry : S->rootGroup()->entriesRecursive(false)) {
                             if (entry->iconUuid() == icon) {
                                 users << entry->title();
+                            } else if (iconsUsedBy(entry).contains(icon)) {
+                                users << QStringLiteral("%1 (older version)").arg(entry->title());
                             }
                         }
                         item.title = name.isEmpty() ? QStringLiteral("(unnamed icon)") : name;
@@ -603,13 +634,17 @@ namespace kpmerge
             switch (item.action) {
             case Action::EntryAdded:
                 requireGroup(item, se->group());
-                requireIcon(item, se->iconUuid());
+                for (const auto& icon : iconsUsedBy(se)) {
+                    requireIcon(item, icon);
+                }
                 break;
             case Action::EntryMoved:
                 requireGroup(item, se->group());
                 break;
             case Action::EntryModified:
-                requireIcon(item, se->iconUuid());
+                for (const auto& icon : iconsUsedBy(se)) {
+                    requireIcon(item, icon);
+                }
                 break;
             case Action::GroupAdded:
             case Action::GroupMoved:
@@ -677,7 +712,12 @@ namespace kpmerge
             if (item.action == Action::GroupMoved) {
                 Group* sg = S->rootGroup()->findGroupByUuid(item.uuid);
                 Group* tx = T->rootGroup()->findGroupByUuid(item.uuid);
-                Group* tp = sg && sg->parentGroup() ? T->rootGroup()->findGroupByUuid(sg->parentGroup()->uuid()) : nullptr;
+                // The destination may be a new group: climb the source tree to the nearest group
+                // the target already has; that is where the new groups will be created.
+                Group* tp = nullptr;
+                for (Group* d = sg ? sg->parentGroup() : nullptr; d && !tp; d = d->parentGroup()) {
+                    tp = T->rootGroup()->findGroupByUuid(d->uuid());
+                }
                 QList<int> chain;
                 bool insideX = false;
                 for (Group* g = tp; g; g = g->parentGroup()) {
@@ -691,6 +731,45 @@ namespace kpmerge
                 }
                 if (insideX) {
                     item.dependsOn << chain;
+                }
+            }
+        }
+
+        // A destination path is shown with the incoming group names and places. If a group on
+        // that path is itself renamed or moved by another item, say the path depends on it.
+        {
+            QSet<QUuid> groupsChangingPath;
+            for (const auto& item : plan.items) {
+                if (item.action == Action::GroupMoved) {
+                    groupsChangingPath.insert(item.uuid);
+                } else if (item.action == Action::GroupModified) {
+                    for (const auto& f : item.fields) {
+                        if (f.field == QStringLiteral("Name")) {
+                            groupsChangingPath.insert(item.uuid);
+                        }
+                    }
+                }
+            }
+            for (auto& item : plan.items) {
+                if (item.action != Action::EntryMoved && item.action != Action::GroupMoved) {
+                    continue;
+                }
+                const Group* destination = nullptr;
+                if (item.action == Action::EntryMoved) {
+                    Entry* se = S->rootGroup()->findEntryByUuid(item.uuid);
+                    destination = se ? se->group() : nullptr;
+                } else {
+                    Group* sg = S->rootGroup()->findGroupByUuid(item.uuid);
+                    destination = sg ? sg->parentGroup() : nullptr;
+                }
+                if (anyAncestor(destination, [&](const Group* g) { return groupsChangingPath.contains(g->uuid()); })) {
+                    item.toPath += QStringLiteral(" *");
+                    item.summary = QStringLiteral("%1 → %2").arg(item.fromPath, item.toPath);
+                    item.explanation += QStringLiteral(" * This path uses the group names and places from %1. A group on it "
+                                                       "is renamed or moved by another item under Groups; if you drop that "
+                                                       "item, the entry lands in the same group under its current name and "
+                                                       "place in %2.")
+                                            .arg(plan.sourceName, plan.targetName);
                 }
             }
         }
@@ -725,33 +804,68 @@ namespace kpmerge
                 info.selectable = false;
                 info.selected = false;
                 plan.items.append(info);
-            } else if (te->group() && se->group() && te->group()->uuid() == se->group()->uuid()
+            }
+            // History versions with the same timestamp on both sides but different visible
+            // content. Merger::mergeHistory() keeps the copy from the side whose current version
+            // is newer; on a tie the target's copy.
+            {
+                QMap<qint64, const Entry*> targetHistory;
+                for (const auto* h : te->historyItems()) {
+                    targetHistory.insert(h->timeInfo().lastModificationTime().toSecsSinceEpoch(), h);
+                }
+                const bool sourceWins = tTime.toSecsSinceEpoch() < sTime.toSecsSinceEpoch();
+                for (const auto* sh : se->historyItems()) {
+                    const auto when = sh->timeInfo().lastModificationTime();
+                    const auto* th = targetHistory.value(when.toSecsSinceEpoch());
+                    if (!th) {
+                        continue;
+                    }
+                    const auto fields = diffEntries(th, sh);
+                    if (fields.isEmpty()) {
+                        continue; // only invisible bookkeeping differs
+                    }
+                    const QString kept = sourceWins ? plan.sourceName : plan.targetName;
+                    const QString lost = sourceWins ? plan.targetName : plan.sourceName;
+                    PlanItem info;
+                    info.id = nextId++;
+                    info.action = Action::HistoryConflict;
+                    info.uuid = se->uuid();
+                    info.title = te->title();
+                    info.location = entryLocation(te);
+                    info.fields = fields;
+                    info.summary = QStringLiteral("older version from %1 differs · %2's copy is kept").arg(formatTime(when), kept);
+                    const QString why = sourceWins ? QStringLiteral("its current version is newer")
+                                                   : sameSecond(sTime, tTime)
+                                                       ? QStringLiteral("both current versions are equally new and it is the file being written")
+                                                       : QStringLiteral("its current version is newer");
+                    info.explanation =
+                        QStringLiteral("Both files contain an older version of this entry from %1, but with different content. "
+                                       "History keeps one version per timestamp: KeePassXC keeps %2's copy (%3), and %4's "
+                                       "copy of that older version is lost. Nothing to choose here; copy values by hand if "
+                                       "you need them.")
+                            .arg(formatTime(when), kept, why, lost);
+                    info.selectable = false;
+                    info.selected = false;
+                    plan.items.append(info);
+                }
+            }
+            if (visibleDiff.isEmpty() && te->group() && se->group() && te->group()->uuid() == se->group()->uuid()
                        && te->equals(se, CompareItemIgnoreMilliseconds)) {
                 ++plan.identicalEntries;
             }
         }
-        // KeePassXC's warnings name entries as "title[uuid hex]". Rewrite them with the entry's
-        // location instead. "Entry of ... contains conflicting changes" is dropped: KeePassXC
-        // also emits it for every entry it merely moves (same previous-parent quirk as above),
-        // and the real cases are already listed as conflict items.
-        static const QRegularExpression entryRef(QStringLiteral("^(.*) of (.*)\\[([0-9a-f]{32})\\](.*)$"));
+        // KeePassXC logs "... of title[uuid] ... contains conflicting changes" for entries and
+        // history versions with equal timestamps but different content. It also does so when
+        // only invisible bookkeeping differs (Entry::equals compares the previous parent group
+        // even with CompareItemIgnoreLocation), and it depends on log capture. kpmerge computes
+        // these conflicts itself (ConflictSameTime / HistoryConflict items) and drops the lines.
         QStringList warnings;
         for (const auto& warning : plan.warnings) {
-            const auto match = entryRef.match(warning);
-            if (!match.hasMatch()) {
-                warnings << warning;
+            if (warning.startsWith(QStringLiteral("Entry of ")) || warning.startsWith(QStringLiteral("History entry of "))
+                || warning.startsWith(QStringLiteral("Inconsistent history entry of "))) {
                 continue;
             }
-            if (match.captured(1) == QStringLiteral("Entry")) {
-                continue;
-            }
-            const QUuid uuid = QUuid::fromRfc4122(QByteArray::fromHex(match.captured(3).toLatin1()));
-            Entry* entry = T->rootGroup()->findEntryByUuid(uuid);
-            if (!entry) {
-                entry = S->rootGroup()->findEntryByUuid(uuid);
-            }
-            const QString where = entry ? QStringLiteral(" (in %1)").arg(entryLocation(entry)) : QString();
-            warnings << QStringLiteral("%1 of “%2”%3%4").arg(match.captured(1), match.captured(2), where, match.captured(4));
+            warnings << warning;
         }
         warnings.removeDuplicates();
         plan.warnings = warnings;
@@ -823,12 +937,26 @@ namespace kpmerge
             return out;
         };
 
-        // Dropped content change: make the source copy identical to the target version,
-        // keeping the source's location time so the separate "moved" decision is unaffected.
+        QSet<QUuid> acceptedEntryMoves;
+        for (const auto& item : plan.items) {
+            if (item.action == Action::EntryMoved && item.selected) {
+                acceptedEntryMoves.insert(item.uuid);
+            }
+        }
+        // Dropped content change. Without an accepted move the entry is simply taken out of the
+        // source copy, so Merger never touches it (even merging identical histories can rewrite
+        // the target's history: Merger keeps one version per second).
+        // With an accepted move, the source copy is made identical to the target version while
+        // keeping the source's location time, so only the move applies; verify() checks the
+        // history stayed the same.
         for (const auto* item : byAction(Action::EntryModified)) {
             Entry* fe = fRoot->findEntryByUuid(item->uuid);
             Entry* te = T->rootGroup()->findEntryByUuid(item->uuid);
             if (!fe || !te) {
+                continue;
+            }
+            if (!acceptedEntryMoves.contains(item->uuid)) {
+                delete fe;
                 continue;
             }
             Entry* replacement = te->clone(Entry::CloneIncludeHistory);
@@ -976,12 +1104,52 @@ namespace kpmerge
             }
         }
 
+        // Entries nobody selected a content change for must come out exactly as they were:
+        // same visible fields, same history. The re-merge below cannot see that.
+        const Database* T = target(dir).db.data();
+        QSet<QUuid> changedOnPurpose;
+        for (const auto& item : plan.items) {
+            if ((item.action == Action::EntryModified || item.action == Action::EntryDeleted) && item.selected) {
+                changedOnPurpose.insert(item.uuid);
+            }
+        }
+        for (auto* te : T->rootGroup()->entriesRecursive(false)) {
+            if (changedOnPurpose.contains(te->uuid())) {
+                continue;
+            }
+            const Entry* re = result->rootGroup()->findEntryByUuid(te->uuid());
+            bool same = re && diffEntries(te, re).isEmpty() && re->historyItems().size() == te->historyItems().size();
+            for (int i = 0; same && i < te->historyItems().size(); ++i) {
+                const auto* th = te->historyItems().at(i);
+                const auto* rh = re->historyItems().at(i);
+                same = sameSecond(th->timeInfo().lastModificationTime(), rh->timeInfo().lastModificationTime())
+                       && diffEntries(th, rh).isEmpty();
+            }
+            if (!same) {
+                problems << QStringLiteral("Changed although no change to it was selected: \"%1\" (%2)")
+                                .arg(te->title(), entryLocation(te));
+            }
+        }
+
+        // Snapshot entries so a change Merger reports again but that alters nothing (e.g. an
+        // older version that the history size limit discards right away) is not a problem.
+        QHash<QUuid, Entry*> before;
+        for (auto* re : result->rootGroup()->entriesRecursive(false)) {
+            before.insert(re->uuid(), re->clone(Entry::CloneIncludeHistory));
+        }
         Merger::ChangeList residual;
         {
             LogCapture capture;
             Merger merger(source(dir).db.data(), result);
             residual = merger.merge();
         }
+        auto changedByResidual = [&](const Merger::Change& change) {
+            if (change.type() != Merger::Change::Type::Modified || !before.contains(change.uuid())) {
+                return true;
+            }
+            const Entry* after = result->rootGroup()->findEntryByUuid(change.uuid());
+            return !after || !after->equals(before.value(change.uuid()), CompareItemIgnoreMilliseconds);
+        };
         QSet<QString> actual;
         QHash<QString, QString> residualText;
         for (const auto& change : residual) {
@@ -989,6 +1157,9 @@ namespace kpmerge
                 && (change.details() == kDeletedObjectsText || change.details().startsWith(QStringLiteral("Adding custom data "))
                     || change.details().startsWith(QStringLiteral("Removed custom data ")))) {
                 continue; // deletion bookkeeping follows the deletions; custom data is checked by value above
+            }
+            if (!changedByResidual(change)) {
+                continue;
             }
             actual.insert(changeKey(change));
             residualText.insert(changeKey(change), change.toString());
@@ -1010,6 +1181,7 @@ namespace kpmerge
                 problems << QStringLiteral("Merged although dropped: %1").arg(label(key));
             }
         }
+        qDeleteAll(before);
         problems.sort();
         return problems;
     }

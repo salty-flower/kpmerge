@@ -49,7 +49,8 @@ namespace kpmerge
                 {QObject::tr("Database metadata"),
                  {Action::IconAdded, Action::CustomDataSet, Action::CustomDataRemoved, Action::DeletedObjectsChanged,
                   Action::Unclassified}},
-                {QObject::tr("Conflicts — KeePassXC keeps the current version, nothing to choose"), {Action::ConflictSameTime}},
+                {QObject::tr("Conflicts — KeePassXC keeps one version, nothing to choose"),
+                 {Action::ConflictSameTime, Action::HistoryConflict}},
                 {QObject::tr("Only in the file being written — left as is"), {Action::OnlyInTarget}, false},
             };
         }
@@ -101,6 +102,8 @@ namespace kpmerge
         m_aIntoB->setObjectName(QStringLiteral("aIntoB"));
         m_tree->setObjectName(QStringLiteral("changes"));
         m_details->setObjectName(QStringLiteral("details"));
+        m_notes->setObjectName(QStringLiteral("notes"));
+        m_bIntoA->setObjectName(QStringLiteral("bIntoA"));
         m_showSecrets->setObjectName(QStringLiteral("showSecrets"));
         m_writeButton->setObjectName(QStringLiteral("write"));
         resize(1200, 800);
@@ -220,6 +223,9 @@ namespace kpmerge
     void MainWindow::setBusy(bool busy, const QString& message)
     {
         m_unlockButton->setEnabled(!busy);
+        m_panelA->setEnabled(!busy);
+        m_panelB->setEnabled(!busy);
+        m_sameCredentials->setEnabled(!busy);
         m_review->setEnabled(!busy && m_session.isLoaded());
         if (busy) {
             QApplication::setOverrideCursor(Qt::BusyCursor);
@@ -252,6 +258,11 @@ namespace kpmerge
             return;
         }
 
+        // From here on the previous pair is gone: a failed unlock must not leave its plan and
+        // write button active under the new file names.
+        m_plan = MergePlan();
+        showPlan();
+        m_review->setEnabled(false);
         setBusy(true, tr("Unlocking both databases (key derivation can take a few seconds)…"));
         auto errorOut = QSharedPointer<QString>::create();
         auto plan = QSharedPointer<MergePlan>::create();
@@ -271,6 +282,7 @@ namespace kpmerge
         });
         m_watcher.setFuture(QtConcurrent::run(&m_engine, [this, pathA, pathB, keyA, keyB, errorOut, plan, dir] {
             QString err;
+            m_session.clear();
             if (!m_session.load(pathA, keyA, pathB, keyB, &err)) {
                 *errorOut = err;
                 return;

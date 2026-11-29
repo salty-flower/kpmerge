@@ -79,13 +79,15 @@ private slots:
         QCOMPARE(findEntry(session.a().db.data(), "gmail")->historyItems().size(), 2);
     }
 
-    void acceptedMovePreservesItsLocationTimestamp()
+    // KeePassXC's Merger moves entries without copying the source's "location changed" time
+    // (it does copy it for groups). kpmerge matches keepassxc-cli and says so in the plan.
+    void acceptedMoveKeepsKeePassXCLocationTimestamp()
     {
         Scenario s;
         MergeSession session;
         const auto plan = planFor(session, s);
-        QVERIFY(item(plan, Action::EntryMoved, "fb"));
-        const auto movedAt = findEntry(session.b().db.data(), "fb")->timeInfo().locationChanged();
+        QVERIFY(item(plan, Action::EntryMoved, "fb")->explanation.contains("old \"moved on\" date"));
+        const auto movedAt = findEntry(session.a().db.data(), "fb")->timeInfo().locationChanged();
         const auto applied = session.apply(plan, Direction::BIntoA, false);
         QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
         const auto* entry = findEntry(session.a().db.data(), "fb");
@@ -124,6 +126,28 @@ private slots:
         }));
     }
 
+    // fb moves into Email; if Email is renamed by B too, the shown path depends on that item.
+    void movePathThatDependsOnARenameIsMarked()
+    {
+        Scenario s;
+        QString error;
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        auto* email = findGroup(b.data(), "Email");
+        email->setUpdateTimeinfo(false);
+        email->setName("Mail");
+        TimeInfo info = email->timeInfo();
+        info.setLastModificationTime(at(5));
+        email->setTimeInfo(info);
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        const auto plan = planFor(session, s);
+        const auto* fb = item(plan, Action::EntryMoved, "fb");
+        QCOMPARE(fb->toPath, QString("Mail *"));
+        QVERIFY(fb->explanation.contains("current name"));
+        const auto* toplevel = item(plan, Action::EntryMoved, "toplevel");
+        QCOMPARE(toplevel->toPath, QString("Travel"));
+    }
+
     void moveUnderNewDescendantRequiresAncestorMove()
     {
         Scenario s;
@@ -152,8 +176,46 @@ private slots:
         const auto* moveP = item(plan, Action::GroupMoved, "P");
         const auto* moveX = item(plan, Action::GroupMoved, "X");
         QVERIFY(moveP && moveX);
+        QVERIFY(moveX->dependsOn.contains(moveP->id));
         plan.setSelected(moveP->id, false);
         QVERIFY(!plan.find(moveX->id)->selected);
+    }
+
+    // Two files whose history holds a version with the same timestamp but different content.
+    void historyConflictsAreItemsInBothDirections()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        for (auto [db, pw] : {std::pair{a.data(), "hist-A"}, std::pair{b.data(), "hist-B"}}) {
+            auto* e = findEntry(db, "fb");
+            auto* h = e->clone(Entry::CloneNoFlags);
+            h->setUpdateTimeinfo(false);
+            h->setPassword(pw);
+            TimeInfo ti = h->timeInfo();
+            ti.setLastModificationTime(at(1, 10));
+            h->setTimeInfo(ti);
+            e->addHistoryItem(h);
+        }
+        writeFile(s.pathA, serialize(a.data()));
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        QVERIFY(session.load(s.pathA, testKey(), s.pathB, nullptr, &error));
+        for (auto dir : {Direction::BIntoA, Direction::AIntoB, Direction::BIntoA}) {
+            const auto plan = session.plan(dir, &error);
+            QVERIFY2(plan.warnings.isEmpty(), qPrintable(plan.warnings.join('\n')));
+            const auto* conflict = item(plan, Action::HistoryConflict, "fb");
+            QVERIFY(conflict);
+            QVERIFY(!conflict->selectable);
+            QCOMPARE(conflict->fields.size(), 1);
+            QCOMPARE(conflict->fields[0].field, QString("Password"));
+            const QString targetPw = dir == Direction::BIntoA ? "hist-A" : "hist-B";
+            QCOMPARE(conflict->fields[0].current, targetPw);
+            // fb's current version is newer in B (moved there at at(2)? no: only location) -> equal
+            // modification times, so the file being written keeps its copy.
+            QVERIFY(conflict->summary.contains(dir == Direction::BIntoA ? "A.kdbx's copy is kept" : "B.kdbx's copy is kept"));
+        }
     }
 
     // Found by GPT review probes; kept as regression tests.

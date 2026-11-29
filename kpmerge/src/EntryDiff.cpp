@@ -53,7 +53,8 @@ namespace kpmerge
             const auto* assoc = e->autoTypeAssociations();
             QStringList windows;
             for (int i = 0; i < assoc->size(); ++i) {
-                windows << assoc->get(i).window;
+                const auto a = assoc->get(i);
+                windows << (a.sequence.isEmpty() ? a.window : QStringLiteral("%1 → %2").arg(a.window, a.sequence));
             }
             if (!windows.isEmpty()) {
                 parts << QStringLiteral("windows: %1").arg(windows.join(QStringLiteral(", ")));

@@ -21,6 +21,7 @@
             pkgs.cmake
             pkgs.ninja
             pkgs.ccache
+            pkgs.nushell # runs kpmerge/build.nu
             pkgs.keepassxc # keepassxc-cli, used by the cross-check test
             pkgs.kdePackages.qtwayland
             # Native look under Plasma: KDE platform theme + Breeze style.

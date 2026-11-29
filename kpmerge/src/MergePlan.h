@@ -27,6 +27,9 @@ namespace kpmerge
         // Informational, never applied by the merge:
         // same modification time but different content -> KeePassXC keeps the current version.
         ConflictSameTime,
+        // Same for an older (history) version: both files hold a version with the same
+        // timestamp but different content, and KeePassXC keeps only one of them.
+        HistoryConflict,
         // Exists only in the database being written to; the merge leaves it alone.
         OnlyInTarget,
         // A change KeePassXC reported that kpmerge could not classify.

@@ -21,12 +21,19 @@ The test suite checks that against the real `keepassxc-cli` binary.
   two versions with the same modification time but different content.
   KeePassXC keeps the version in the file being written and discards the other one, not even into history.
   kpmerge lists these so you can copy values by hand.
+- The same for older versions in history:
+  when both files hold a version from the same second with different visible content,
+  KeePassXC keeps only one (from the file whose current version is newer).
+  Versions that differ only in internal bookkeeping are not listed.
 - Entries that exist only in the file being written. A merge never touches them.
 - KeePassXC merge behaviour that loses or skips data, said out loud:
   - if the file being written keeps unlimited history,
     KeePassXC's merge drops the replaced version of every changed entry instead of moving it into history;
   - for groups, KeePassXC does not merge the "expires" flag or a switch back to built-in icon #0;
-    those rows are labelled "KeePassXC does not merge this".
+    those rows are labelled "KeePassXC does not merge this";
+  - a merged entry move keeps the entry's old "moved on" date.
+- A move destination marked `*` uses the incoming group names and places;
+  a group on that path is renamed or moved by another item you can drop.
 
 Passwords and protected fields stay masked until you tick "Show passwords and protected fields".
 UUIDs are never shown; items are named by title and group path.
@@ -53,7 +60,8 @@ When you press "Write merged file":
 1. If the target file changed on disk since it was unlocked, nothing is written.
 2. The merged database is encrypted in memory and decrypted again,
    and the merge is re-run against it.
-   The only differences left must be exactly the changes you dropped;
+   The only differences left must be exactly the changes you dropped,
+   and every entry you did not select a change for must still have the same fields and history;
    otherwise nothing is written.
 3. A backup copy of the current file is written next to it
    (`<name>.<timestamp>.kpmerge-backup.kdbx`, unless you untick it).

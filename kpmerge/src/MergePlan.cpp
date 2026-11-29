@@ -33,6 +33,8 @@ namespace kpmerge
             return QStringLiteral("Deletion records");
         case Action::ConflictSameTime:
             return QStringLiteral("Conflict (kept current)");
+        case Action::HistoryConflict:
+            return QStringLiteral("History conflict");
         case Action::OnlyInTarget:
             return QStringLiteral("Only in target");
         case Action::Unclassified:
@@ -43,7 +45,7 @@ namespace kpmerge
 
     bool isInformational(Action action)
     {
-        return action == Action::ConflictSameTime || action == Action::OnlyInTarget;
+        return action == Action::ConflictSameTime || action == Action::HistoryConflict || action == Action::OnlyInTarget;
     }
 
     PlanItem* MergePlan::find(int id)
