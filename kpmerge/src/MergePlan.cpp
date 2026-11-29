@@ -92,6 +92,7 @@ namespace kpmerge
                 }
             }
         }
+        refreshLinked();
         return changed;
     }
 
@@ -101,6 +102,20 @@ namespace kpmerge
             if (item.selectable) {
                 item.selected = selected;
             }
+        }
+        refreshLinked();
+    }
+
+    void MergePlan::refreshLinked()
+    {
+        for (auto& item : items) {
+            if (item.linkedId < 0) {
+                continue;
+            }
+            const auto* linked = find(item.linkedId);
+            const bool on = linked && linked->selected;
+            item.summary = on ? item.summaryIfLinkedSelected : item.summaryIfLinkedDropped;
+            item.explanation = on ? item.explanationIfLinkedSelected : item.explanationIfLinkedDropped;
         }
     }
 

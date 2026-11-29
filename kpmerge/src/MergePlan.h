@@ -61,6 +61,15 @@ namespace kpmerge
         // Identity of the underlying Merger change, used to check the saved result.
         QString verifyKey;
 
+        // Informational items whose outcome depends on another item's checkbox (a history
+        // conflict only happens if the entry's change is merged): summary/explanation switch
+        // between the two variants below when that item is selected or dropped.
+        int linkedId = -1;
+        QString summaryIfLinkedSelected;
+        QString explanationIfLinkedSelected;
+        QString summaryIfLinkedDropped;
+        QString explanationIfLinkedDropped;
+
         bool selectable = true;
         bool selected = true;
         // Items that must also be applied for this one to make sense (e.g. the new parent group).
@@ -89,5 +98,7 @@ namespace kpmerge
         int selectableCount() const;
         int selectedCount() const;
         QList<const PlanItem*> dropped() const;
+        // Update the text of items linked to another item's selection (see PlanItem::linkedId).
+        void refreshLinked();
     };
 } // namespace kpmerge

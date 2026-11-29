@@ -775,6 +775,12 @@ namespace kpmerge
         }
 
         // ---- informational items: what the merge will *not* do -------------------------
+        QHash<QUuid, int> entryModifiedId;
+        for (const auto& item : plan.items) {
+            if (item.action == Action::EntryModified) {
+                entryModifiedId.insert(item.uuid, item.id);
+            }
+        }
         QSet<QUuid> sourceEntries;
         for (auto* se : S->rootGroup()->entriesRecursive(false)) {
             sourceEntries.insert(se->uuid());
@@ -846,7 +852,69 @@ namespace kpmerge
                             .arg(formatTime(when), kept, why, lost);
                     info.selectable = false;
                     info.selected = false;
+                    if (sourceWins && entryModifiedId.contains(se->uuid())) {
+                        // Only merging the entry's change replaces the target's copy.
+                        info.linkedId = entryModifiedId.value(se->uuid());
+                        info.summaryIfLinkedSelected = info.summary;
+                        info.explanationIfLinkedSelected = info.explanation;
+                        info.summaryIfLinkedDropped =
+                            QStringLiteral("older version from %1 differs · %2's copy is kept (the change to this entry is dropped)")
+                                .arg(formatTime(when), plan.targetName);
+                        info.explanationIfLinkedDropped =
+                            QStringLiteral("Both files contain an older version of this entry from %1, but with different "
+                                           "content. You dropped the change to this entry, so it is not merged and %2's "
+                                           "copy stays as it is.")
+                                .arg(formatTime(when), plan.targetName);
+                    }
                     plan.items.append(info);
+                }
+            }
+            // Within one file: two older versions from the same second with different content.
+            // When KeePassXC merges this entry it keeps one version per second, so one of them
+            // is lost. That only happens if the entry's change is merged.
+            if (entryModifiedId.contains(se->uuid())) {
+                for (const auto& [entry, file] : {std::pair{static_cast<const Entry*>(te), plan.targetName},
+                                                 std::pair{static_cast<const Entry*>(se), plan.sourceName}}) {
+                    QMap<qint64, QList<const Entry*>> bySecond;
+                    for (const auto* h : entry->historyItems()) {
+                        bySecond[h->timeInfo().lastModificationTime().toSecsSinceEpoch()] << h;
+                    }
+                    for (auto it = bySecond.cbegin(); it != bySecond.cend(); ++it) {
+                        if (it.value().size() < 2) {
+                            continue;
+                        }
+                        const auto fields = diffEntries(it.value().first(), it.value().last());
+                        if (fields.isEmpty()) {
+                            continue;
+                        }
+                        const auto when = formatTime(it.value().first()->timeInfo().lastModificationTime());
+                        PlanItem info;
+                        info.id = nextId++;
+                        info.action = Action::HistoryConflict;
+                        info.uuid = se->uuid();
+                        info.title = te->title();
+                        info.location = entryLocation(te);
+                        info.fields = fields;
+                        info.linkedId = entryModifiedId.value(se->uuid());
+                        info.summaryIfLinkedSelected =
+                            QStringLiteral("%1 has two older versions from %2 · only one is kept").arg(file, when);
+                        info.explanationIfLinkedSelected =
+                            QStringLiteral("%1 holds two different older versions of this entry saved in the same second (%2). "
+                                           "History keeps one version per second, so when KeePassXC merges this entry only "
+                                           "one of them survives. The table compares the two versions. Drop the change to "
+                                           "this entry to keep both.")
+                                .arg(file, when);
+                        info.summaryIfLinkedDropped =
+                            QStringLiteral("%1 has two older versions from %2 · not affected, the change to this entry is dropped")
+                                .arg(file, when);
+                        info.explanationIfLinkedDropped =
+                            QStringLiteral("%1 holds two different older versions of this entry saved in the same second (%2). "
+                                           "You dropped the change to this entry, so it is not merged and nothing is lost.")
+                                .arg(file, when);
+                        info.selectable = false;
+                        info.selected = false;
+                        plan.items.append(info);
+                    }
                 }
             }
             if (visibleDiff.isEmpty() && te->group() && se->group() && te->group()->uuid() == se->group()->uuid()
@@ -869,6 +937,7 @@ namespace kpmerge
         }
         warnings.removeDuplicates();
         plan.warnings = warnings;
+        plan.refreshLinked();
 
         // Merger::mergeHistory() loops `historyMaxItems` times to detect history changes, so with
         // unlimited history (-1) it never applies merged history: the replaced version is lost.
@@ -937,34 +1006,12 @@ namespace kpmerge
             return out;
         };
 
-        QSet<QUuid> acceptedEntryMoves;
-        for (const auto& item : plan.items) {
-            if (item.action == Action::EntryMoved && item.selected) {
-                acceptedEntryMoves.insert(item.uuid);
-            }
-        }
-        // Dropped content change. Without an accepted move the entry is simply taken out of the
-        // source copy, so Merger never touches it (even merging identical histories can rewrite
-        // the target's history: Merger keeps one version per second).
-        // With an accepted move, the source copy is made identical to the target version while
-        // keeping the source's location time, so only the move applies; verify() checks the
-        // history stayed the same.
+        // Dropped content change: the entry is taken out of the source copy, so Merger never
+        // touches it. (Even merging identical histories can rewrite the target's history:
+        // Merger keeps one version per second.) If the entry's move is accepted, buildResult()
+        // applies that move itself afterwards, the way Merger::moveEntry() does.
         for (const auto* item : byAction(Action::EntryModified)) {
-            Entry* fe = fRoot->findEntryByUuid(item->uuid);
-            Entry* te = T->rootGroup()->findEntryByUuid(item->uuid);
-            if (!fe || !te) {
-                continue;
-            }
-            if (!acceptedEntryMoves.contains(item->uuid)) {
-                delete fe;
-                continue;
-            }
-            Entry* replacement = te->clone(Entry::CloneIncludeHistory);
-            replacement->setUpdateTimeinfo(false);
-            setLocationChanged(replacement, fe->timeInfo().locationChanged());
-            Group* group = fe->group();
-            delete fe;
-            replacement->setGroup(group, false);
+            delete fRoot->findEntryByUuid(item->uuid);
         }
         // Dropped move: the source copy claims it was last moved when the target's was.
         for (const auto* item : byAction(Action::EntryMoved)) {
@@ -1066,8 +1113,49 @@ namespace kpmerge
         LogCapture capture;
         Merger merger(F.data(), result.data());
         const auto changes = merger.merge();
+        int count = changes.size();
+
+        // Accepted moves of entries whose content change was dropped (see filteredSource()):
+        // move them like Merger::moveEntry(), without touching timestamps or history.
+        const Database* S = source(dir).db.data();
+        QSet<QUuid> droppedChanges;
+        for (const auto& item : plan.items) {
+            if (item.action == Action::EntryModified && !item.selected) {
+                droppedChanges.insert(item.uuid);
+            }
+        }
+        for (const auto& item : plan.items) {
+            if (item.action != Action::EntryMoved || !item.selected || !droppedChanges.contains(item.uuid)) {
+                continue;
+            }
+            const Entry* se = S->rootGroup()->findEntryByUuid(item.uuid);
+            Entry* re = result->rootGroup()->findEntryByUuid(item.uuid);
+            Group* destination = se && se->group() ? result->rootGroup()->findGroupByUuid(se->group()->uuid()) : nullptr;
+            if (!re || !destination) {
+                if (error) {
+                    *error = QStringLiteral("Cannot apply the move of \"%1\": its destination group is missing.").arg(item.title);
+                }
+                return {};
+            }
+            Group* from = re->group();
+            const bool fromUpdates = from && from->canUpdateTimeinfo();
+            const bool toUpdates = destination->canUpdateTimeinfo();
+            const bool entryUpdates = re->canUpdateTimeinfo();
+            if (from) {
+                from->setUpdateTimeinfo(false);
+            }
+            destination->setUpdateTimeinfo(false);
+            re->setUpdateTimeinfo(false);
+            re->setGroup(destination);
+            re->setUpdateTimeinfo(entryUpdates);
+            destination->setUpdateTimeinfo(toUpdates);
+            if (from) {
+                from->setUpdateTimeinfo(fromUpdates);
+            }
+            ++count;
+        }
         if (applied) {
-            *applied = changes.size();
+            *applied = count;
         }
         return result;
     }
@@ -1159,6 +1247,8 @@ namespace kpmerge
                 continue; // deletion bookkeeping follows the deletions; custom data is checked by value above
             }
             if (!changedByResidual(change)) {
+                // Reported again but alters nothing: neither "still pending" nor "applied".
+                expected.remove(changeKey(change));
                 continue;
             }
             actual.insert(changeKey(change));

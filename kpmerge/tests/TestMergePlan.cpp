@@ -218,6 +218,104 @@ private slots:
         }
     }
 
+    // Third review round (GPT): reproductions from the report.
+    void acceptedMoveWithDroppedEditPreservesDuplicateHistory()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        auto* target = findEntry(a.data(), "fb");
+        modifyEntry(target, at(1), [](Entry* e) { e->setPassword("second"); });
+        modifyEntry(target, at(1, 2), [](Entry* e) { e->setPassword("third"); });
+        modifyEntry(findEntry(b.data(), "fb"), at(3), [](Entry* e) { e->setPassword("incoming"); });
+        writeFile(s.pathA, serialize(a.data()));
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        const auto* edit = item(plan, Action::EntryModified, "fb");
+        QVERIFY(edit);
+        plan.setSelected(edit->id, false);
+        QVERIFY(item(plan, Action::EntryMoved, "fb")->selected);
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+        const auto* saved = findEntry(session.a().db.data(), "fb");
+        QCOMPARE(saved->group()->name(), QString("Email"));
+        QCOMPARE(saved->password(), QString("third"));
+        QCOMPARE(saved->historyItems().size(), 2);
+    }
+
+    void droppedNoOpHistoryDoesNotBlockMerge()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        a->metadata()->setHistoryMaxSize(1);
+        auto* bank = findEntry(a.data(), "bank");
+        bank->removeHistoryItems(bank->historyItems());
+        writeFile(s.pathA, serialize(a.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        const auto* edit = item(plan, Action::EntryModified, "bank");
+        QVERIFY(edit);
+        plan.setSelected(edit->id, false);
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+    }
+
+    void historyConflictWinnerMatchesDroppedEdit()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        // gmail is newer in B, and both sides have conflicting history from at(1).
+        modifyEntry(findEntry(a.data(), "gmail"), at(1, 20), [](Entry* e) { e->setPassword("target-current"); });
+        findEntry(a.data(), "gmail")->historyItems().first()->setUpdateTimeinfo(false);
+        findEntry(b.data(), "gmail")->historyItems().first()->setUpdateTimeinfo(false);
+        findEntry(a.data(), "gmail")->historyItems().first()->setPassword("target-history");
+        findEntry(b.data(), "gmail")->historyItems().first()->setPassword("source-history");
+        writeFile(s.pathA, serialize(a.data()));
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        auto plan = planFor(session, s);
+        QVERIFY(item(plan, Action::HistoryConflict, "gmail"));
+        plan.setSelected(item(plan, Action::EntryModified, "gmail")->id, false);
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+        QCOMPARE(findEntry(session.a().db.data(), "gmail")->historyItems().first()->password(), QString("target-history"));
+        QVERIFY2(item(plan, Action::HistoryConflict, "gmail")->summary.contains("A.kdbx's copy is kept"),
+                 qPrintable(item(plan, Action::HistoryConflict, "gmail")->summary));
+    }
+
+    void sameSideHistoryConflictIsDisclosed()
+    {
+        Scenario s;
+        QString error;
+        auto a = MergeSession::readDatabase(readFile(s.pathA), testKey(), &error);
+        auto b = MergeSession::readDatabase(readFile(s.pathB), testKey(), &error);
+        auto* target = findEntry(a.data(), "fb");
+        modifyEntry(target, at(1), [](Entry* e) { e->setPassword("second"); });
+        modifyEntry(target, at(2), [](Entry* e) { e->setPassword("third"); });
+        auto* source = findEntry(b.data(), "fb");
+        source->setPassword("incoming");
+        auto ti = source->timeInfo();
+        ti.setLastModificationTime(at(3));
+        source->setTimeInfo(ti);
+        QVERIFY(source->historyItems().isEmpty());
+        writeFile(s.pathA, serialize(a.data()));
+        writeFile(s.pathB, serialize(b.data()));
+        MergeSession session;
+        const auto plan = planFor(session, s);
+        const auto applied = session.apply(plan, Direction::BIntoA, false);
+        QVERIFY2(applied.ok, qPrintable(applied.error + applied.verificationProblems.join('\n')));
+        const auto* saved = findEntry(session.a().db.data(), "fb");
+        QCOMPARE(saved->historyItems().size(), 2); // one at(1) version + old current at(2)
+        QCOMPARE(saved->historyItems().first()->password(), QString("f4ce"));
+        QVERIFY2(item(plan, Action::HistoryConflict, "fb") || !plan.warnings.isEmpty(),
+                 "The merge discarded the target's 'second' history version without any conflict row or warning");
+    }
+
     // Found by GPT review probes; kept as regression tests.
     void droppedMoveKeepsAcceptedChange()
     {

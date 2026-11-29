@@ -25,6 +25,9 @@ The test suite checks that against the real `keepassxc-cli` binary.
   when both files hold a version from the same second with different visible content,
   KeePassXC keeps only one (from the file whose current version is newer).
   Versions that differ only in internal bookkeeping are not listed.
+  Two different versions from the same second inside one file are listed too:
+  merging that entry keeps only one of them.
+  These rows update with your selection: if you drop the entry's change, nothing is lost.
 - Entries that exist only in the file being written. A merge never touches them.
 - KeePassXC merge behaviour that loses or skips data, said out loud:
   - if the file being written keeps unlimited history,

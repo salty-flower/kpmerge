@@ -406,6 +406,11 @@ namespace kpmerge
                         row->setCheckState(0, state);
                     }
                 }
+                if (item && item->linkedId >= 0) {
+                    // Text that depends on another item's checkbox (history conflicts).
+                    row->setText(2, item->summary);
+                    row->setToolTip(2, item->summary);
+                }
             }
         }
         m_updatingTree = wasUpdating;
